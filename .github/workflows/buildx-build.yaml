@@ -22,7 +22,15 @@ defaults:
 
 jobs:
   integration:
-    runs-on: cw-static-pub-x64-4c
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: cw-static-pub-x64-4c
+            arch: amd64
+          - runner: cw-static-pub-arm-4c
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     services:
       registry:
         image: registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
@@ -30,24 +38,72 @@ jobs:
           - 5000:5000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Write a test image and an empty registry config
+      - name: Write a test image and Docker configs
         run: |
-          mkdir -p "$RUNNER_TEMP/image"
-          # RUN makes the arm64 leg execute under QEMU, so a missing emulator fails the build.
-          printf 'FROM public.ecr.aws/docker/library/busybox:stable\nRUN uname -m > /arch\n' > "$RUNNER_TEMP/image/Dockerfile"
+          mkdir -p "$RUNNER_TEMP/image" ~/.docker
+          # RUN makes a foreign-architecture leg execute under QEMU, so a missing emulator fails the build.
+          # The random stamp differs on every real execution, so two images share it only through the build cache.
+          printf 'FROM busybox:stable\nRUN uname -m > /arch && cat /proc/sys/kernel/random/uuid > /stamp\n' > "$RUNNER_TEMP/image/Dockerfile"
           echo '{"auths":{}}' > "$RUNNER_TEMP/docker-config.json"
-      - name: Build and push a multi-arch image with the in-job builder
+          # Stands in for a registry login made earlier in the job, which the action must leave alone.
+          echo '{"auths":{"earlier-login.invalid":{}}}' > ~/.docker/config.json
+          sha256sum ~/.docker/config.json > "$RUNNER_TEMP/docker-config.sha256"
+      - name: Build for the runner's own architecture
         uses: ./build/buildx-build
         with:
           context: ${{ runner.temp }}/image
           dockerfile: ${{ runner.temp }}/image/Dockerfile
-          tags: localhost:5000/buildx-build-smoke:test
+          tags: localhost:5000/buildx-build-smoke:native
           docker-config: ${{ runner.temp }}/docker-config.json
           # The builder runs in a container; host networking lets it reach the registry service.
           driver-opts: network=host
-          buildx-args: --platform=linux/amd64,linux/arm64
-      - name: Verify both architectures were pushed
+      - name: Verify the native image, no QEMU setup, and the caller's Docker config
         run: |
+          sha256sum -c "$RUNNER_TEMP/docker-config.sha256"
+          test -z "$(ls /proc/sys/fs/binfmt_misc 2>/dev/null | grep '^qemu-' || true)"
+          test "$(docker run --rm localhost:5000/buildx-build-smoke:native cat /arch)" = "$(uname -m)"
+      - name: Build again with a fresh builder
+        uses: ./build/buildx-build
+        with:
+          context: ${{ runner.temp }}/image
+          dockerfile: ${{ runner.temp }}/image/Dockerfile
+          tags: localhost:5000/buildx-build-smoke:native-again
+          docker-config: ${{ runner.temp }}/docker-config.json
+          driver-opts: network=host
+      - name: Build once more without the cache
+        uses: ./build/buildx-build
+        with:
+          context: ${{ runner.temp }}/image
+          dockerfile: ${{ runner.temp }}/image/Dockerfile
+          tags: localhost:5000/buildx-build-smoke:native-uncached
+          docker-config: ${{ runner.temp }}/docker-config.json
+          driver-opts: network=host
+          cache: "false"
+      - name: Verify the default registry cache was written and reused
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          curl -fsS -o /dev/null -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json' \
+            "http://localhost:5000/v2/buildx-build-smoke/manifests/buildcache-$ARCH"
+          docker run --rm localhost:5000/buildx-build-smoke:native cat /stamp > "$RUNNER_TEMP/stamp"
+          test -s "$RUNNER_TEMP/stamp"
+          test "$(docker run --rm localhost:5000/buildx-build-smoke:native-again cat /stamp)" = "$(cat "$RUNNER_TEMP/stamp")"
+          # Without the cache the step really runs again, so the stamp must differ.
+          test "$(docker run --rm localhost:5000/buildx-build-smoke:native-uncached cat /stamp)" != "$(cat "$RUNNER_TEMP/stamp")"
+      - name: Build and push a multi-arch image under emulation
+        uses: ./build/buildx-build
+        with:
+          context: ${{ runner.temp }}/image
+          dockerfile: ${{ runner.temp }}/image/Dockerfile
+          tags: localhost:5000/buildx-build-smoke:multi
+          docker-config: ${{ runner.temp }}/docker-config.json
+          driver-opts: network=host
+          setup-qemu: "true"
+          buildx-args: --platform=linux/amd64,linux/arm64
+      - name: Verify both architectures, cache reuse, and the caller's Docker config
+        run: |
+          sha256sum -c "$RUNNER_TEMP/docker-config.sha256"
+          test "$(docker run --rm localhost:5000/buildx-build-smoke:multi cat /stamp)" = "$(cat "$RUNNER_TEMP/stamp")"
           curl -fsS -H 'Accept: application/vnd.oci.image.index.v1+json' \
-            http://localhost:5000/v2/buildx-build-smoke/manifests/test |
+            http://localhost:5000/v2/buildx-build-smoke/manifests/multi |
             jq -e '[.manifests[].platform.architecture] | contains(["amd64", "arm64"])'

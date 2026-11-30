@@ -25,6 +25,14 @@ inputs:
     required: false
     default: ""
     description: Newline-separated driver options for the in-job docker-container builder (e.g. network=host)
+  setup-qemu:
+    required: false
+    default: "false"
+    description: Whether to register QEMU emulators before building. Set to "true" only to build for an architecture other than the runner's
+  cache:
+    required: false
+    default: "true"
+    description: Whether to reuse layers through a registry cache stored next to the image as the tag 'buildcache-<runner architecture>'. Ignored when buildx-args already has --cache-from or --cache-to
 
   # NOTE: docker-config is required if registry, username and password are not provided.
   #       If both are provided, docker-config will be used.
@@ -60,7 +68,19 @@ runs:
         REGISTRY: ${{ inputs.registry }}
         REGISTRY_USERNAME: ${{ inputs.username }}
         REGISTRY_PASSWORD: ${{ inputs.password }}
+        SETUP_QEMU: ${{ inputs.setup-qemu }}
+        CACHE: ${{ inputs.cache }}
       run: |
+        # inputs are strings, so anything but these two values would silently turn a switch on or off
+        if [[ "$SETUP_QEMU" != "true" && "$SETUP_QEMU" != "false" ]]; then
+          echo "::error::'setup-qemu' must be \"true\" or \"false\"."
+          exit 1
+        fi
+        if [[ "$CACHE" != "true" && "$CACHE" != "false" ]]; then
+          echo "::error::'cache' must be \"true\" or \"false\"."
+          exit 1
+        fi
+
         # mask username
         if [[ ! -z "$REGISTRY_USERNAME" ]]; then
           echo "::add-mask::$REGISTRY_USERNAME"
@@ -132,12 +152,14 @@ runs:
           cp "$DOCKER_CONFIG" "$GITHUB_ACTION_PATH/_tmp/buildkit/.docker/config.json"
         fi
 
-    # BuildKit Step 1 -- Emulation for platforms the runner cannot build natively
+    # BuildKit Step 1 -- Emulation for platforms the runner cannot build natively (opt-in)
     - name: Setup QEMU
+      if: ${{ inputs.setup-qemu == 'true' }}
       uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
     # BuildKit Step 2 -- Create a docker-container builder inside this job
     - name: Setup BuildKit Builder
+      id: builder
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       with:
         driver: docker-container
@@ -148,7 +170,9 @@ runs:
       shell: bash
       env:
         ADDITIONAL_BUILDX_ARGS: ${{ inputs.buildx-args }}
+        BUILDER: ${{ steps.builder.outputs.name }}
         BUILD_CONTEXT: ${{ inputs.context }}
+        CACHE: ${{ inputs.cache }}
         DOCKERFILE_PATH: ${{ inputs.dockerfile }}
         TAGS: ${{ inputs.tags }}
       run: |
@@ -160,13 +184,48 @@ runs:
         # normalize additional buildx args
         ADDITIONAL_BUILDX_ARGS=$(echo $ADDITIONAL_BUILDX_ARGS | tr '\n' ' ')
 
-        # copy registry auth location
-        mkdir -p ~/.docker
-        cp "$GITHUB_ACTION_PATH/_tmp/buildkit/.docker/config.json" ~/.docker/config.json
+        # The in-job builder starts empty, so by default reuse layers through a registry cache next to the image.
+        # Cache flags the caller passes win: nothing is added then.
+        cache_args=""
+        caller_cache=false
+        for arg in $ADDITIONAL_BUILDX_ARGS; do
+          case "$arg" in
+            --cache-from | --cache-from=* | --cache-to | --cache-to=*) caller_cache=true ;;
+          esac
+        done
+        if [[ "$CACHE" == "true" && "$caller_cache" == "false" ]]; then
+          image=$(echo $TAGS | tr ',' ' ' | awk '{print $1}')
+          # drop the tag but keep a registry port: only the last path segment can carry the tag
+          if [[ "${image##*/}" == *:* ]]; then
+            image="${image%:*}"
+          fi
+          # one cache per runner architecture, so native builds of different architectures do not overwrite each other
+          case "$(uname -m)" in
+            x86_64) arch=amd64 ;;
+            aarch64 | arm64) arch=arm64 ;;
+            *) arch=$(uname -m) ;;
+          esac
+          cache_ref="$image:buildcache-$arch"
+          # mode=min caches only the layers of the pushed image, so no intermediate stage is published.
+          # ignore-error keeps a registry that rejects the cache from failing the build.
+          cache_args="--cache-from=type=registry,ref=$cache_ref --cache-to=type=registry,ref=$cache_ref,mode=min,image-manifest=true,oci-mediatypes=true,ignore-error=true"
+          echo "Using registry build cache: $cache_ref"
+        fi
+
+        # Authenticate from the action's own Docker config dir, so the caller's config is never written or removed.
+        caller_docker_dir="${DOCKER_CONFIG:-$HOME/.docker}"
+        # buildx state, CLI plugins and Docker contexts also live under the Docker config dir; keep them visible.
+        export BUILDX_CONFIG="${BUILDX_CONFIG:-$caller_docker_dir/buildx}"
+        export DOCKER_CONFIG="$GITHUB_ACTION_PATH/_tmp/buildkit/.docker"
+        for shared in cli-plugins contexts; do
+          if [[ -d "$caller_docker_dir/$shared" ]]; then
+            ln -sfn "$caller_docker_dir/$shared" "$DOCKER_CONFIG/$shared"
+          fi
+        done
 
         # construct buildx build
         echo "::debug::Constructing buildx command..."
-        buildx_cmd="docker buildx build $ADDITIONAL_BUILDX_ARGS $tags --file $DOCKERFILE_PATH --push $BUILD_CONTEXT"
+        buildx_cmd="docker buildx build --builder $BUILDER $cache_args $ADDITIONAL_BUILDX_ARGS $tags --file $DOCKERFILE_PATH --push $BUILD_CONTEXT"
         echo "::debug::Buildx command: '$buildx_cmd'"
 
         # run buildx_cmd
@@ -181,10 +240,4 @@ runs:
         if [[ -d "$GITHUB_ACTION_PATH/_tmp/buildkit" ]]; then
           echo "::debug::Removing temp BuildKit workspace..."
           rm -rf "$GITHUB_ACTION_PATH/_tmp/buildkit"
-        fi
-
-        # remove home registry auth location
-        if [[ -f ~/.docker/config.json ]]; then
-          echo "::debug::Removing home registry auth location..."
-          rm -f ~/.docker/config.json
         fi
