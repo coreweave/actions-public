@@ -24,6 +24,26 @@ on:
         required: false
         type: string
         default: ""
+      cache:
+        description: Whether to reuse layers through a registry cache. Ignored when buildx-args already has --cache-from or --cache-to
+        required: false
+        type: boolean
+        default: true
+      cache-ref:
+        description: Where the registry cache is stored, as a repository with an optional tag. Defaults to the tag 'buildcache' in the image's repository. '-<architecture>' is appended to the tag
+        required: false
+        type: string
+        default: ""
+      cache-mode:
+        description: Which layers the registry cache holds. "max" caches every build stage, "min" only the layers of the pushed image
+        required: false
+        type: string
+        default: "max"
+      driver-opts:
+        description: Newline-separated driver options for the builder each build job creates
+        required: false
+        type: string
+        default: ""
       runners:
         description: A JSON list of the architectures to build and the runner of that architecture to build each on
         required: false
@@ -88,7 +108,7 @@ jobs:
           # GHCR only accepts lowercase image paths.
           echo "ref=${image,,}:$first_tag-$ARCH" >> "$GITHUB_OUTPUT"
       - name: Build and push
-        uses: coreweave/actions-public/build/buildx-build@29659daca5e6cac4c15bfca32022e81d8ee89fc9 # v2.1.0
+        uses: coreweave/actions-public/build/buildx-build@df3470cadf963ec676c379fe8731f5c27c02b2e7 # v2.3.0
         with:
           context: ${{ inputs.context }}
           dockerfile: ${{ inputs.dockerfile }}
@@ -96,6 +116,10 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+          cache: ${{ inputs.cache }}
+          cache-ref: ${{ inputs.cache-ref }}
+          cache-mode: ${{ inputs.cache-mode }}
+          driver-opts: ${{ inputs.driver-opts }}
           buildx-args: |
             --metadata-file ${{ runner.temp }}/build-and-push-metadata.json
             ${{ inputs.buildx-args }}
