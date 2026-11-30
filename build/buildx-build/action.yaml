@@ -29,6 +29,10 @@ inputs:
     required: false
     default: "false"
     description: Whether to register QEMU emulators before building. Set to "true" only to build for an architecture other than the runner's
+  cache:
+    required: false
+    default: "true"
+    description: Whether to reuse layers through a registry cache stored next to the image as the tag 'buildcache-<runner architecture>'. Ignored when buildx-args already has --cache-from or --cache-to
 
   # NOTE: docker-config is required if registry, username and password are not provided.
   #       If both are provided, docker-config will be used.
@@ -65,10 +69,15 @@ runs:
         REGISTRY_USERNAME: ${{ inputs.username }}
         REGISTRY_PASSWORD: ${{ inputs.password }}
         SETUP_QEMU: ${{ inputs.setup-qemu }}
+        CACHE: ${{ inputs.cache }}
       run: |
-        # inputs are strings, so anything but these two values would silently skip or run QEMU setup
+        # inputs are strings, so anything but these two values would silently turn a switch on or off
         if [[ "$SETUP_QEMU" != "true" && "$SETUP_QEMU" != "false" ]]; then
           echo "::error::'setup-qemu' must be \"true\" or \"false\"."
+          exit 1
+        fi
+        if [[ "$CACHE" != "true" && "$CACHE" != "false" ]]; then
+          echo "::error::'cache' must be \"true\" or \"false\"."
           exit 1
         fi
 
@@ -163,6 +172,7 @@ runs:
         ADDITIONAL_BUILDX_ARGS: ${{ inputs.buildx-args }}
         BUILDER: ${{ steps.builder.outputs.name }}
         BUILD_CONTEXT: ${{ inputs.context }}
+        CACHE: ${{ inputs.cache }}
         DOCKERFILE_PATH: ${{ inputs.dockerfile }}
         TAGS: ${{ inputs.tags }}
       run: |
@@ -173,6 +183,34 @@ runs:
 
         # normalize additional buildx args
         ADDITIONAL_BUILDX_ARGS=$(echo $ADDITIONAL_BUILDX_ARGS | tr '\n' ' ')
+
+        # The in-job builder starts empty, so by default reuse layers through a registry cache next to the image.
+        # Cache flags the caller passes win: nothing is added then.
+        cache_args=""
+        caller_cache=false
+        for arg in $ADDITIONAL_BUILDX_ARGS; do
+          case "$arg" in
+            --cache-from | --cache-from=* | --cache-to | --cache-to=*) caller_cache=true ;;
+          esac
+        done
+        if [[ "$CACHE" == "true" && "$caller_cache" == "false" ]]; then
+          image=$(echo $TAGS | tr ',' ' ' | awk '{print $1}')
+          # drop the tag but keep a registry port: only the last path segment can carry the tag
+          if [[ "${image##*/}" == *:* ]]; then
+            image="${image%:*}"
+          fi
+          # one cache per runner architecture, so native builds of different architectures do not overwrite each other
+          case "$(uname -m)" in
+            x86_64) arch=amd64 ;;
+            aarch64 | arm64) arch=arm64 ;;
+            *) arch=$(uname -m) ;;
+          esac
+          cache_ref="$image:buildcache-$arch"
+          # mode=min caches only the layers of the pushed image, so no intermediate stage is published.
+          # ignore-error keeps a registry that rejects the cache from failing the build.
+          cache_args="--cache-from=type=registry,ref=$cache_ref --cache-to=type=registry,ref=$cache_ref,mode=min,image-manifest=true,oci-mediatypes=true,ignore-error=true"
+          echo "Using registry build cache: $cache_ref"
+        fi
 
         # Authenticate from the action's own Docker config dir, so the caller's config is never written or removed.
         caller_docker_dir="${DOCKER_CONFIG:-$HOME/.docker}"
@@ -187,7 +225,7 @@ runs:
 
         # construct buildx build
         echo "::debug::Constructing buildx command..."
-        buildx_cmd="docker buildx build --builder $BUILDER $ADDITIONAL_BUILDX_ARGS $tags --file $DOCKERFILE_PATH --push $BUILD_CONTEXT"
+        buildx_cmd="docker buildx build --builder $BUILDER $cache_args $ADDITIONAL_BUILDX_ARGS $tags --file $DOCKERFILE_PATH --push $BUILD_CONTEXT"
         echo "::debug::Buildx command: '$buildx_cmd'"
 
         # run buildx_cmd

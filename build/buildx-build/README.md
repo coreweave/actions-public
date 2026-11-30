@@ -46,6 +46,12 @@ For an exhaustive list of options you can provide to `buildx-args:`, please refe
     # Default: "false"
     setup-qemu: "false"
 
+    # Description: Whether to reuse layers through a registry cache stored next to the image.
+    # Ignored when buildx-args already has --cache-from or --cache-to.
+    # Required: false
+    # Default: "true"
+    cache: "true"
+
     # Description: A Docker configuration file which buildx will use to authenticate to a container registry to push your image.
     # NOTE: This option takes precedence even if username and password are provided.
     # Required: false
@@ -88,7 +94,7 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: coreweave/actions-public/build/buildx-build@main
         with:
           context: .
@@ -120,6 +126,33 @@ Architectures other than the runner's are then built under emulation, which is m
       --platform=linux/amd64,linux/arm64
 ```
 
+## Build Cache
+The builder is created fresh in every job, so it has no layers of its own to reuse. By default the action therefore
+keeps a registry cache next to the image: it reads from and writes to the tag `buildcache-<architecture>` in the
+repository of the first entry in `tags`, where `<architecture>` is the runner's (`amd64` or `arm64`). For
+`ghcr.io/acme/app:1.2.3` built on an arm64 runner, that is `ghcr.io/acme/app:buildcache-arm64`.
+
+- Each runner architecture has its own cache, so the native per-architecture jobs above do not overwrite each other.
+  An emulated multi-arch build keeps all of its architectures in the one cache of the runner it runs on.
+- Jobs on the same architecture share one cache, and the last one to finish replaces it.
+- The cache holds only the layers of the image that is pushed (`mode=min`). Layers of intermediate build stages are
+  not published.
+- The credentials passed to the action must be allowed to push that tag. If the registry rejects the cache, the build
+  still succeeds, without a cache for the next run.
+
+To choose the cache location or its options yourself, pass `--cache-from` and `--cache-to` in `buildx-args`; the
+action then adds no cache flags of its own. For example, a private cache repository can hold every build stage:
+
+```yaml
+- uses: coreweave/actions-public/build/buildx-build@main
+  with:
+    buildx-args: |
+      --cache-from=type=registry,ref=<registry-url>/app-cache:${{ runner.arch }}
+      --cache-to=type=registry,ref=<registry-url>/app-cache:${{ runner.arch }},mode=max
+```
+
+Set `cache: "false"` to build without a cache.
+
 ## Docker Configuration
 The action authenticates from its own temporary Docker config directory. It does not write to or remove the Docker
 config the job already has, so a registry login made earlier in the job is still there afterwards. The build itself
@@ -136,7 +169,7 @@ build-and-push-image-with-docker-config:
   runs-on: ubuntu-latest
   steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Create Docker config
       run: |
