@@ -43,7 +43,16 @@ jobs:
           mkdir -p "$RUNNER_TEMP/image" ~/.docker
           # RUN makes a foreign-architecture leg execute under QEMU, so a missing emulator fails the build.
           # The random stamp differs on every real execution, so two images share it only through the build cache.
-          printf 'FROM busybox:stable\nRUN uname -m > /arch && cat /proc/sys/kernel/random/uuid > /stamp\n' > "$RUNNER_TEMP/image/Dockerfile"
+          # It is written in an intermediate stage, and LABEL changes the final stage before that stage is copied in:
+          # a build with another LABEL keeps the stamp only if the cache holds intermediate stages (mode=max).
+          cat > "$RUNNER_TEMP/image/Dockerfile" <<'EOF'
+          FROM busybox:stable AS builder
+          RUN uname -m > /arch && cat /proc/sys/kernel/random/uuid > /stamp
+          FROM busybox:stable
+          ARG LABEL=none
+          RUN echo "$LABEL" > /label
+          COPY --from=builder /arch /stamp /
+          EOF
           echo '{"auths":{}}' > "$RUNNER_TEMP/docker-config.json"
           # Stands in for a registry login made earlier in the job, which the action must leave alone.
           echo '{"auths":{"earlier-login.invalid":{}}}' > ~/.docker/config.json
@@ -70,6 +79,7 @@ jobs:
           tags: localhost:5000/buildx-build-smoke:native-again
           docker-config: ${{ runner.temp }}/docker-config.json
           driver-opts: network=host
+          buildx-args: --build-arg LABEL=again
       - name: Build once more without the cache
         uses: ./build/buildx-build
         with:
@@ -79,6 +89,27 @@ jobs:
           docker-config: ${{ runner.temp }}/docker-config.json
           driver-opts: network=host
           cache: "false"
+      - name: Build with a chosen cache location in min mode
+        uses: ./build/buildx-build
+        with:
+          context: ${{ runner.temp }}/image
+          dockerfile: ${{ runner.temp }}/image/Dockerfile
+          tags: localhost:5000/buildx-build-smoke:min
+          docker-config: ${{ runner.temp }}/docker-config.json
+          driver-opts: network=host
+          cache-ref: localhost:5000/buildx-build-cache:smoke
+          cache-mode: min
+      - name: Build again from the min cache
+        uses: ./build/buildx-build
+        with:
+          context: ${{ runner.temp }}/image
+          dockerfile: ${{ runner.temp }}/image/Dockerfile
+          tags: localhost:5000/buildx-build-smoke:min-again
+          docker-config: ${{ runner.temp }}/docker-config.json
+          driver-opts: network=host
+          cache-ref: localhost:5000/buildx-build-cache:smoke
+          cache-mode: min
+          buildx-args: --build-arg LABEL=again
       - name: Verify the default registry cache was written and reused
         env:
           ARCH: ${{ matrix.arch }}
@@ -90,6 +121,10 @@ jobs:
           test "$(docker run --rm localhost:5000/buildx-build-smoke:native-again cat /stamp)" = "$(cat "$RUNNER_TEMP/stamp")"
           # Without the cache the step really runs again, so the stamp must differ.
           test "$(docker run --rm localhost:5000/buildx-build-smoke:native-uncached cat /stamp)" != "$(cat "$RUNNER_TEMP/stamp")"
+          # The chosen cache location was used, and min mode did not keep the intermediate stage.
+          curl -fsS -o /dev/null -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json' \
+            "http://localhost:5000/v2/buildx-build-cache/manifests/smoke-$ARCH"
+          test "$(docker run --rm localhost:5000/buildx-build-smoke:min-again cat /stamp)" != "$(docker run --rm localhost:5000/buildx-build-smoke:min cat /stamp)"
       - name: Build and push a multi-arch image under emulation
         uses: ./build/buildx-build
         with:
