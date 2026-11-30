@@ -52,13 +52,12 @@ jobs:
           docker-config: ${{ runner.temp }}/docker-config.json
           # The builder runs in a container; host networking lets it reach the registry service.
           driver-opts: network=host
-          setup-qemu: "false"
       - name: Verify the native image, no QEMU setup, and the caller's Docker config
         run: |
           sha256sum -c "$RUNNER_TEMP/docker-config.sha256"
           test -z "$(ls /proc/sys/fs/binfmt_misc 2>/dev/null | grep '^qemu-' || true)"
           test "$(docker run --rm localhost:5000/buildx-build-smoke:native cat /arch)" = "$(uname -m)"
-      - name: Build and push a multi-arch image
+      - name: Build and push a multi-arch image under emulation
         uses: ./build/buildx-build
         with:
           context: ${{ runner.temp }}/image
@@ -66,6 +65,7 @@ jobs:
           tags: localhost:5000/buildx-build-smoke:multi
           docker-config: ${{ runner.temp }}/docker-config.json
           driver-opts: network=host
+          setup-qemu: "true"
           buildx-args: --platform=linux/amd64,linux/arm64
       - name: Verify both architectures and the caller's Docker config
         run: |

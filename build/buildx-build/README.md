@@ -41,10 +41,10 @@ For an exhaustive list of options you can provide to `buildx-args:`, please refe
     # Default: ""
     driver-opts: ""
 
-    # Description: Whether to register QEMU emulators before building. Set to "false" when the job only builds for the runner's own architecture.
+    # Description: Whether to register QEMU emulators before building. Set to "true" only to build for an architecture other than the runner's.
     # Required: false
-    # Default: "true"
-    setup-qemu: "true"
+    # Default: "false"
+    setup-qemu: "false"
 
     # Description: A Docker configuration file which buildx will use to authenticate to a container registry to push your image.
     # NOTE: This option takes precedence even if username and password are provided.
@@ -69,20 +69,12 @@ For an exhaustive list of options you can provide to `buildx-args:`, please refe
 ```
 
 ## Multi-arch Builds
-Pass the target platforms through `buildx-args`. The action sets up QEMU, so platforms that differ from the runner's
-architecture are built under emulation, which is much slower than a native build.
-
-```yaml
-- name: Build & Push Image (BuildKit)
-  uses: coreweave/actions-public/build/buildx-build@main
-  with:
-    buildx-args: |
-      --platform=linux/amd64,linux/arm64
-```
+By default the action builds for the architecture of the runner it is on and sets up no emulation.
 
 ### Native Builds Per Architecture
-To avoid emulation, build each architecture on a runner of that architecture, then join the results into one tag.
-Each build job pushes its own tag and skips QEMU setup; a final job creates the multi-arch tag from them.
+Build each architecture on a runner of that architecture, then join the results into one tag.
+Each build job pushes its own tag; a final job creates the multi-arch tag from them with
+[`docker buildx imagetools create`][imagetools-create-docs].
 
 ```yaml
 jobs:
@@ -103,7 +95,6 @@ jobs:
           dockerfile: Dockerfile
           tags: <registry-url>/app:${{ github.sha }}-${{ matrix.arch }}
           docker-config: <path-to-config.json>
-          setup-qemu: "false"
 
   manifest:
     needs: build
@@ -116,7 +107,18 @@ jobs:
             <registry-url>/app:${{ github.sha }}-arm64
 ```
 
-`setup-qemu: "false"` only skips registering emulators on the runner. It is safe whenever the job builds for the runner's own architecture.
+### Emulated Builds on One Runner
+To build several architectures in a single job, opt in to QEMU and pass the platforms through `buildx-args`.
+Architectures other than the runner's are then built under emulation, which is much slower than a native build.
+
+```yaml
+- name: Build & Push Image (BuildKit)
+  uses: coreweave/actions-public/build/buildx-build@main
+  with:
+    setup-qemu: "true"
+    buildx-args: |
+      --platform=linux/amd64,linux/arm64
+```
 
 ## Docker Configuration
 The action authenticates from its own temporary Docker config directory. It does not write to or remove the Docker
