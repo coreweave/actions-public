@@ -1,0 +1,53 @@
+---
+name: Buildx build
+on:
+  pull_request:
+    paths:
+      - build/buildx-build/**
+      - .github/workflows/buildx-build.yaml
+  push:
+    branches:
+      - main
+    paths:
+      - build/buildx-build/**
+      - .github/workflows/buildx-build.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  integration:
+    runs-on: cw-static-pub-x64-4c
+    services:
+      registry:
+        image: registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+        ports:
+          - 5000:5000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Write a test image and an empty registry config
+        run: |
+          mkdir -p "$RUNNER_TEMP/image"
+          # RUN makes the arm64 leg execute under QEMU, so a missing emulator fails the build.
+          printf 'FROM public.ecr.aws/docker/library/busybox:stable\nRUN uname -m > /arch\n' > "$RUNNER_TEMP/image/Dockerfile"
+          echo '{"auths":{}}' > "$RUNNER_TEMP/docker-config.json"
+      - name: Build and push a multi-arch image with the in-job builder
+        uses: ./build/buildx-build
+        with:
+          context: ${{ runner.temp }}/image
+          dockerfile: ${{ runner.temp }}/image/Dockerfile
+          tags: localhost:5000/buildx-build-smoke:test
+          docker-config: ${{ runner.temp }}/docker-config.json
+          # The builder runs in a container; host networking lets it reach the registry service.
+          driver-opts: network=host
+          buildx-args: --platform=linux/amd64,linux/arm64
+      - name: Verify both architectures were pushed
+        run: |
+          curl -fsS -H 'Accept: application/vnd.oci.image.index.v1+json' \
+            http://localhost:5000/v2/buildx-build-smoke/manifests/test |
+            jq -e '[.manifests[].platform.architecture] | contains(["amd64", "arm64"])'

@@ -17,18 +17,14 @@ inputs:
     required: true
     description: Filepath resolving to the Dockerfile to use
 
-  # BuildKit Inputs
-  endpoint:
-    required: true
-    description: The endpoint of the BuildKit builder (e.g. tcp://buildkitd-amd64.git-devprod:1234)
-  append:
-    required: false
-    default: ""
-    description: Additional endpoints to append to the builder, YAML string (these will share the same mTLS certs as the primary endpoint)
   buildx-args:
     required: false
     default: ""
     description: Extra arguments to pass to the 'buildx build' command
+  driver-opts:
+    required: false
+    default: ""
+    description: Newline-separated driver options for the in-job docker-container builder (e.g. network=host)
 
   # NOTE: docker-config is required if registry, username and password are not provided.
   #       If both are provided, docker-config will be used.
@@ -51,17 +47,6 @@ inputs:
     default: ""
     description: The password to authenticate to the container registry
 
-  # Doppler Secrets
-  doppler-token:
-    required: true
-    description: The Doppler token to fetch the BuildKit client certs (e.g. secrets.DOPPLER_BUILDKIT_CLIENT_READ_TOKEN)
-  doppler-config:
-    required: true
-    description: The Doppler config to fetch the BuildKit client certs (e.g. prod)
-  doppler-project:
-    required: true
-    description: The Doppler project to fetch the BuildKit client certs (e.g. devprod-buildkit-consumer)
-
 runs:
   using: composite
   steps:
@@ -75,10 +60,6 @@ runs:
         REGISTRY: ${{ inputs.registry }}
         REGISTRY_USERNAME: ${{ inputs.username }}
         REGISTRY_PASSWORD: ${{ inputs.password }}
-        DOPPLER_TOKEN: ${{ inputs.doppler-token }}
-        DOPPLER_CONFIG: ${{ inputs.doppler-config }}
-        DOPPLER_PROJECT: ${{ inputs.doppler-project }}
-        APPEND_ENDPOINTS: ${{ inputs.append }}
       run: |
         # mask username
         if [[ ! -z "$REGISTRY_USERNAME" ]]; then
@@ -93,12 +74,6 @@ runs:
         # check that tags are provided
         if [[ -z "$TAGS" ]]; then
           echo "::error::'tags' input is required."
-          exit 1
-        fi
-
-        # check that doppler inputs are provided
-        if [[ -z "$DOPPLER_TOKEN" || -z "$DOPPLER_CONFIG" || -z "$DOPPLER_PROJECT" ]]; then
-          echo "::error::Doppler token, config and project are required."
           exit 1
         fi
 
@@ -157,58 +132,16 @@ runs:
           cp "$DOCKER_CONFIG" "$GITHUB_ACTION_PATH/_tmp/buildkit/.docker/config.json"
         fi
 
-    # BuildKit Step 1 -- Fetch Client Certs
-    # NOTE: DO NOT USE THE OUTPUTS FROM THIS STEP AS INPUTS TO OTHER JOBS!
-    #       THEY SHOULD BE USED ONLY IN THE SAME JOB!
-    - name: Fetch BuildKit Client Certs
-      uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
-      id: client-certs
-      with:
-        doppler-token: ${{ inputs.doppler-token }}
-        doppler-project: ${{ inputs.doppler-project }}
-        doppler-config: ${{ inputs.doppler-config }}
-        inject-env-vars: false
+    # BuildKit Step 1 -- Emulation for platforms the runner cannot build natively
+    - name: Setup QEMU
+      uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
-    - name: Configure Additional Endpoint Certs
-      if: ${{ inputs.append != '' }}
-      shell: bash
-      env:
-        TLS_CACERT: ${{ steps.client-certs.outputs.TLS_CACERT }}
-        TLS_CERT: ${{ steps.client-certs.outputs.TLS_CERT }}
-        TLS_KEY: ${{ steps.client-certs.outputs.TLS_KEY }}
-        APPEND_ENDPOINTS: ${{ inputs.append }}
-      run: |
-        # loop through each additional endpoint and export variables for mTLS client certs starting at 1
-        for i in $(seq 1 $(echo "$APPEND_ENDPOINTS" | yq eval 'length' -)); do
-          echo "::debug::Exporting env var mTLS client certs for builder node $i"
-          {
-            echo "BUILDER_NODE_${i}_AUTH_TLS_CACERT<<EOF"
-            echo "$TLS_CACERT"
-            echo EOF
-          } >> "$GITHUB_ENV"
-          {
-            echo "BUILDER_NODE_${i}_AUTH_TLS_CERT<<EOF"
-            echo "$TLS_CERT"
-            echo EOF
-          } >> "$GITHUB_ENV"
-          {
-            echo "BUILDER_NODE_${i}_AUTH_TLS_KEY<<EOF"
-            echo "$TLS_KEY"
-            echo EOF
-          } >> "$GITHUB_ENV"
-        done
-
-    # BuildKit Step 2 -- Setup BuildKit Builder
+    # BuildKit Step 2 -- Create a docker-container builder inside this job
     - name: Setup BuildKit Builder
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       with:
-        driver: remote
-        endpoint: ${{ inputs.endpoint }}
-        append: ${{ inputs.append }}
-      env:
-        BUILDER_NODE_0_AUTH_TLS_CACERT: ${{ steps.client-certs.outputs.TLS_CACERT }}
-        BUILDER_NODE_0_AUTH_TLS_CERT: ${{ steps.client-certs.outputs.TLS_CERT }}
-        BUILDER_NODE_0_AUTH_TLS_KEY: ${{ steps.client-certs.outputs.TLS_KEY }}
+        driver: docker-container
+        driver-opts: ${{ inputs.driver-opts }}
 
     # BuildKit Step 3 -- Build & Push Image
     - name: Build & Push Image (BuildKit)
@@ -233,7 +166,7 @@ runs:
 
         # construct buildx build
         echo "::debug::Constructing buildx command..."
-        buildx_cmd="buildx build $ADDITIONAL_BUILDX_ARGS $tags --file $DOCKERFILE_PATH --push $BUILD_CONTEXT"
+        buildx_cmd="docker buildx build $ADDITIONAL_BUILDX_ARGS $tags --file $DOCKERFILE_PATH --push $BUILD_CONTEXT"
         echo "::debug::Buildx command: '$buildx_cmd'"
 
         # run buildx_cmd

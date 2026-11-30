@@ -1,6 +1,7 @@
 # `buildx` Build & Push Action
 A CoreWeave Action that uses [`buildx` via BuildKit][buildx-link] to build an image and push it to a container registry.
 
+The action creates a `docker-container` builder inside the job, so it needs a runner with Docker and no access to any external BuildKit endpoint.
 This supports the latest Docker features and multi-arch image builds.
 
 ## Usage
@@ -30,20 +31,15 @@ For an exhaustive list of options you can provide to `buildx-args:`, please refe
     # Required: true
     dockerfile: ""
 
-    # Description: The BuildKit endpoint to connect to (ie. tcp://buildkitd.namespace:1234).
-    # Required: true
-    # Default: ""
-    endpoint: ""
-
-    # Description: Additional endpoints to append to the builder, YAML string
-    # Required: false
-    # Default: ""
-    append: ""
-
     # Description: Extra arguments to pass to the `buildx build` command.
     # Required: false
     # Default: ""
     buildx-args: ""
+
+    # Description: Newline-separated driver options for the in-job docker-container builder (e.g. network=host).
+    # Required: false
+    # Default: ""
+    driver-opts: ""
 
     # Description: A Docker configuration file which buildx will use to authenticate to a container registry to push your image.
     # NOTE: This option takes precedence even if username and password are provided.
@@ -65,42 +61,22 @@ For an exhaustive list of options you can provide to `buildx-args:`, please refe
     # Required: false
     # Default: ""
     password: ${{ secrets.YOUR_REGISTRY_PASSWORD }}
-
-    # Description: The Doppler token to fetch the BuildKit client certs.
-    # NOTE: This should be stored as a repo secret (unless using an org-wide secret).
-    # Required: true
-    # Default: ""
-    doppler-token: ""
-
-    # Description: The Doppler project to fetch the BuildKit client certs.
-    # Required: true
-    # Default: ""
-    doppler-project: ""
-
-    # Description: The Doppler config to fetch the BuildKit client certs (e.g. prod).
-    # Required: true
-    # Default: ""
-    doppler-config: ""
 ```
 
-## Append BuildKit Nodes to Builder
-You can specify more than 1 builder node in order to build your image. This is particularly useful when doing multi-arch builds, where
-one builder is `amd64` native and the other is `arm64` native.
+## Multi-arch Builds
+Pass the target platforms through `buildx-args`. The action sets up QEMU, so platforms that differ from the runner's
+architecture are built under emulation, which is much slower than a native build.
 
-### Multiple Endpoints Example
-In our action implementation, all builder nodes will share the same mTLS client certificates. You can specify additional endpoints by filling in
-the `append:` input to the action. See ["Append additional nodes to the builder" BuildKit docs][append-builder-docs] for more detailed information.
-
-This will add three nodes to the builder *(the third endpoint is simply used as an example to illustrate providing a YAML list)*:
 ```yaml
 - name: Build & Push Image (BuildKit)
   uses: coreweave/actions-public/build/buildx-build@main
   with:
-    endpoint: tcp://buildkitd-amd64.namespace:1234
-    append: |
-      - endpoint: tcp://buildkitd-arm64.namespace:1234
-      - endpoint: tcp://buildkitd-a-third-arch.namespace:1234
+    buildx-args: |
+      --platform=linux/amd64,linux/arm64
 ```
+
+For heavy builds, run one job per architecture on a native runner and merge the results with
+[`docker buildx imagetools create`][imagetools-create-docs].
 
 ## Authenticating to Multiple Container Registries
 
@@ -143,17 +119,9 @@ build-and-push-image-with-docker-config:
     docker-config: _tmp/buildkit/.docker/config.json
 ```
 
-## Doppler Integration
-This action requires that several client-side mTLS certificates be stored in Doppler with
-the following names for BuildKit to use during mutual authentication.
- - `TLS_CACERT`
- - `TLS_CERT`
- - `TLS_KEY`
-
-
 [buildx-link]: https://github.com/docker/buildx
 [repo-secrets-link]: https://docs.github.com/en/actions/security-guides/using-secrets-in-github-actions
 [docker-config-link]: https://docs.docker.com/engine/reference/commandline/cli/#configjson-properties
 [`buildx build` options docs]: https://github.com/docker/buildx/blob/master/docs/reference/buildx_build.md#options
 [secret-mounts-docs-link]: https://docs.docker.com/build/building/secrets/#secret-mounts
-[append-builder-docs]: https://docs.docker.com/build/ci/github-actions/configure-builder/#append-additional-nodes-to-the-builder
+[imagetools-create-docs]: https://docs.docker.com/reference/cli/docker/buildx/imagetools/create/
