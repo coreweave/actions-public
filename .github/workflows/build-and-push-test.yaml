@@ -39,6 +39,8 @@ jobs:
       context: build/build-and-push/test
       dockerfile: build/build-and-push/test/Dockerfile
       tags: smoke, smoke-again
+      # Exercises the cache pass-through: each architecture's cache must land at this tag plus its architecture.
+      cache-ref: ghcr.io/coreweave/actions-public/build-and-push-smoke:cache
 
   verify:
     needs: image
@@ -55,6 +57,9 @@ jobs:
         run: |
           echo "$GHCR_PASSWORD" | docker login ghcr.io --username "$GHCR_USERNAME" --password-stdin
           test "$(jq -r length <<<"$TAGS")" = 2
+          for arch in amd64 arm64; do
+            docker buildx imagetools inspect --raw "ghcr.io/coreweave/actions-public/build-and-push-smoke:cache-$arch" > /dev/null
+          done
           for ref in $(jq -r '.[]' <<<"$TAGS"); do
             docker buildx imagetools inspect --raw "$ref" |
               jq -e '[.manifests[].platform.architecture] | contains(["amd64", "arm64"])'

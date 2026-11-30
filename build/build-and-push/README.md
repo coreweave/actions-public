@@ -43,6 +43,27 @@ jobs:
       # Default: ""
       buildx-args: ""
 
+      # Description: Whether to reuse layers through a registry cache.
+      # Required: false
+      # Default: true
+      cache: true
+
+      # Description: Where the registry cache is stored, as a repository with an optional tag.
+      # "-<architecture>" is appended to the tag.
+      # Required: false
+      # Default: the tag "buildcache" in the image's repository
+      cache-ref: ""
+
+      # Description: Which layers the registry cache holds: "max" for every build stage, "min" for only the pushed image.
+      # Required: false
+      # Default: "max"
+      cache-mode: "max"
+
+      # Description: Newline-separated driver options for the builder each build job creates.
+      # Required: false
+      # Default: ""
+      driver-opts: ""
+
       # Description: A JSON list of the architectures to build and the runner of that architecture to build each on.
       # Required: false
       # Default: amd64 on cw-static-pub-x64-4c and arm64 on cw-static-pub-arm-4c
@@ -57,6 +78,25 @@ architecture it is listed under, and the runners need Docker with buildx and `jq
     with:
       runners: '[{"arch":"amd64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]'
 ```
+
+## Overrides
+Every `buildx build` option goes through `buildx-args` unchanged, for example `--target`, `--build-arg` or `--sbom`.
+Leave `--platform` out, as above.
+
+The cache inputs are handed to [`buildx-build`][buildx-build-cache], which documents them in full:
+
+| To | Set |
+|---|---|
+| Cache only the layers of the pushed image | `cache-mode: "min"` |
+| Store the cache somewhere else | `cache-ref: ghcr.io/acme/app/cache` |
+| Share one cache between several images built from the same Dockerfile | the same `cache-ref`, e.g. `ghcr.io/acme/app/cache:backend`, on each call |
+| Build without a cache | `cache: false` |
+| Take full control | `--cache-from` and `--cache-to` in `buildx-args`. Both architectures then use the same cache location |
+
+> [!WARNING]
+> The default `cache-mode: "max"` stores the layers of every build stage, and a GHCR package created from a public
+> repository can be public. If an intermediate stage holds something that must not be published, set
+> `cache-mode: "min"`.
 
 ## Outputs
 | Output | Description |
