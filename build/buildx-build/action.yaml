@@ -25,6 +25,10 @@ inputs:
     required: false
     default: ""
     description: Newline-separated driver options for the in-job docker-container builder (e.g. network=host)
+  setup-qemu:
+    required: false
+    default: "true"
+    description: Whether to register QEMU emulators before building. Set to "false" when the job only builds for the runner's own architecture
 
   # NOTE: docker-config is required if registry, username and password are not provided.
   #       If both are provided, docker-config will be used.
@@ -60,7 +64,14 @@ runs:
         REGISTRY: ${{ inputs.registry }}
         REGISTRY_USERNAME: ${{ inputs.username }}
         REGISTRY_PASSWORD: ${{ inputs.password }}
+        SETUP_QEMU: ${{ inputs.setup-qemu }}
       run: |
+        # inputs are strings, so anything but these two values would silently skip or run QEMU setup
+        if [[ "$SETUP_QEMU" != "true" && "$SETUP_QEMU" != "false" ]]; then
+          echo "::error::'setup-qemu' must be \"true\" or \"false\"."
+          exit 1
+        fi
+
         # mask username
         if [[ ! -z "$REGISTRY_USERNAME" ]]; then
           echo "::add-mask::$REGISTRY_USERNAME"
@@ -134,10 +145,12 @@ runs:
 
     # BuildKit Step 1 -- Emulation for platforms the runner cannot build natively
     - name: Setup QEMU
+      if: ${{ inputs.setup-qemu == 'true' }}
       uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
     # BuildKit Step 2 -- Create a docker-container builder inside this job
     - name: Setup BuildKit Builder
+      id: builder
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       with:
         driver: docker-container
@@ -148,6 +161,7 @@ runs:
       shell: bash
       env:
         ADDITIONAL_BUILDX_ARGS: ${{ inputs.buildx-args }}
+        BUILDER: ${{ steps.builder.outputs.name }}
         BUILD_CONTEXT: ${{ inputs.context }}
         DOCKERFILE_PATH: ${{ inputs.dockerfile }}
         TAGS: ${{ inputs.tags }}
@@ -160,13 +174,20 @@ runs:
         # normalize additional buildx args
         ADDITIONAL_BUILDX_ARGS=$(echo $ADDITIONAL_BUILDX_ARGS | tr '\n' ' ')
 
-        # copy registry auth location
-        mkdir -p ~/.docker
-        cp "$GITHUB_ACTION_PATH/_tmp/buildkit/.docker/config.json" ~/.docker/config.json
+        # Authenticate from the action's own Docker config dir, so the caller's config is never written or removed.
+        caller_docker_dir="${DOCKER_CONFIG:-$HOME/.docker}"
+        # buildx state, CLI plugins and Docker contexts also live under the Docker config dir; keep them visible.
+        export BUILDX_CONFIG="${BUILDX_CONFIG:-$caller_docker_dir/buildx}"
+        export DOCKER_CONFIG="$GITHUB_ACTION_PATH/_tmp/buildkit/.docker"
+        for shared in cli-plugins contexts; do
+          if [[ -d "$caller_docker_dir/$shared" ]]; then
+            ln -sfn "$caller_docker_dir/$shared" "$DOCKER_CONFIG/$shared"
+          fi
+        done
 
         # construct buildx build
         echo "::debug::Constructing buildx command..."
-        buildx_cmd="docker buildx build $ADDITIONAL_BUILDX_ARGS $tags --file $DOCKERFILE_PATH --push $BUILD_CONTEXT"
+        buildx_cmd="docker buildx build --builder $BUILDER $ADDITIONAL_BUILDX_ARGS $tags --file $DOCKERFILE_PATH --push $BUILD_CONTEXT"
         echo "::debug::Buildx command: '$buildx_cmd'"
 
         # run buildx_cmd
@@ -181,10 +202,4 @@ runs:
         if [[ -d "$GITHUB_ACTION_PATH/_tmp/buildkit" ]]; then
           echo "::debug::Removing temp BuildKit workspace..."
           rm -rf "$GITHUB_ACTION_PATH/_tmp/buildkit"
-        fi
-
-        # remove home registry auth location
-        if [[ -f ~/.docker/config.json ]]; then
-          echo "::debug::Removing home registry auth location..."
-          rm -f ~/.docker/config.json
         fi

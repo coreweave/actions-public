@@ -41,6 +41,11 @@ For an exhaustive list of options you can provide to `buildx-args:`, please refe
     # Default: ""
     driver-opts: ""
 
+    # Description: Whether to register QEMU emulators before building. Set to "false" when the job only builds for the runner's own architecture.
+    # Required: false
+    # Default: "true"
+    setup-qemu: "true"
+
     # Description: A Docker configuration file which buildx will use to authenticate to a container registry to push your image.
     # NOTE: This option takes precedence even if username and password are provided.
     # Required: false
@@ -75,8 +80,48 @@ architecture are built under emulation, which is much slower than a native build
       --platform=linux/amd64,linux/arm64
 ```
 
-For heavy builds, run one job per architecture on a native runner and merge the results with
-[`docker buildx imagetools create`][imagetools-create-docs].
+### Native Builds Per Architecture
+To avoid emulation, build each architecture on a runner of that architecture, then join the results into one tag.
+Each build job pushes its own tag and skips QEMU setup; a final job creates the multi-arch tag from them.
+
+```yaml
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: cw-static-pub-x64-4c
+            arch: amd64
+          - runner: cw-static-pub-arm-4c
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: coreweave/actions-public/build/buildx-build@main
+        with:
+          context: .
+          dockerfile: Dockerfile
+          tags: <registry-url>/app:${{ github.sha }}-${{ matrix.arch }}
+          docker-config: <path-to-config.json>
+          setup-qemu: "false"
+
+  manifest:
+    needs: build
+    runs-on: cw-static-pub-x64-4c
+    steps:
+      # This job must be logged in to the registry, e.g. with DOCKER_CONFIG pointing at a directory holding config.json.
+      - run: |
+          docker buildx imagetools create --tag <registry-url>/app:${{ github.sha }} \
+            <registry-url>/app:${{ github.sha }}-amd64 \
+            <registry-url>/app:${{ github.sha }}-arm64
+```
+
+`setup-qemu: "false"` only skips registering emulators on the runner. It is safe whenever the job builds for the runner's own architecture.
+
+## Docker Configuration
+The action authenticates from its own temporary Docker config directory. It does not write to or remove the Docker
+config the job already has, so a registry login made earlier in the job is still there afterwards. The build itself
+uses only the credentials passed to this action.
 
 ## Authenticating to Multiple Container Registries
 
