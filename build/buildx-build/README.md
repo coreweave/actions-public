@@ -46,11 +46,22 @@ For an exhaustive list of options you can provide to `buildx-args:`, please refe
     # Default: "false"
     setup-qemu: "false"
 
-    # Description: Whether to reuse layers through a registry cache stored next to the image.
+    # Description: Whether to reuse layers through a registry cache.
     # Ignored when buildx-args already has --cache-from or --cache-to.
     # Required: false
     # Default: "true"
     cache: "true"
+
+    # Description: Where the registry cache is stored, as a repository with an optional tag.
+    # "-<runner architecture>" is appended to the tag.
+    # Required: false
+    # Default: the tag "buildcache" in the repository of the first entry in `tags`
+    cache-ref: ""
+
+    # Description: Which layers the registry cache holds: "max" for every build stage, "min" for only the pushed image.
+    # Required: false
+    # Default: "max"
+    cache-mode: "max"
 
     # Description: A Docker configuration file which buildx will use to authenticate to a container registry to push your image.
     # NOTE: This option takes precedence even if username and password are provided.
@@ -128,30 +139,46 @@ Architectures other than the runner's are then built under emulation, which is m
 
 ## Build Cache
 The builder is created fresh in every job, so it has no layers of its own to reuse. By default the action therefore
-keeps a registry cache next to the image: it reads from and writes to the tag `buildcache-<architecture>` in the
-repository of the first entry in `tags`, where `<architecture>` is the runner's (`amd64` or `arm64`). For
-`ghcr.io/acme/app:1.2.3` built on an arm64 runner, that is `ghcr.io/acme/app:buildcache-arm64`.
+keeps a registry cache: it reads from and writes to the tag `buildcache-<architecture>` in the repository of the first
+entry in `tags`, where `<architecture>` is the runner's (`amd64` or `arm64`). For `ghcr.io/acme/app:1.2.3` built on an
+arm64 runner, that is `ghcr.io/acme/app:buildcache-arm64`.
 
-- Each runner architecture has its own cache, so the native per-architecture jobs above do not overwrite each other.
-  An emulated multi-arch build keeps all of its architectures in the one cache of the runner it runs on.
-- Jobs on the same architecture share one cache, and the last one to finish replaces it.
-- The cache holds only the layers of the image that is pushed (`mode=min`). Layers of intermediate build stages are
-  not published.
-- The credentials passed to the action must be allowed to push that tag. If the registry rejects the cache, the build
-  still succeeds, without a cache for the next run.
+- Each runner architecture has its own cache, so native per-architecture jobs do not overwrite each other. An emulated
+  multi-arch build keeps all of its architectures in the one cache of the runner it runs on.
+- Jobs on the same architecture that share a cache location replace each other's cache; the last one to finish wins.
+- The credentials passed to the action must be allowed to push the cache. If the registry rejects it, the build still
+  succeeds, without a cache for the next run.
 
-To choose the cache location or its options yourself, pass `--cache-from` and `--cache-to` in `buildx-args`; the
-action then adds no cache flags of its own. For example, a private cache repository can hold every build stage:
+> [!WARNING]
+> The default `cache-mode: "max"` stores the layers of **every** build stage, including intermediate stages that never
+> reach the pushed image. Anyone who can pull the cache can read them. If an intermediate stage holds something that
+> must not be published, such as private sources, set `cache-mode: "min"` or point `cache-ref` at a private repository.
+> Values passed with `--secret` are never cached in either mode.
+
+### Changing the Cache
+| To | Set |
+|---|---|
+| Cache only the layers of the pushed image | `cache-mode: "min"` |
+| Store the cache somewhere else | `cache-ref: <registry-url>/app-cache` |
+| Share one cache between several images built from the same Dockerfile | the same `cache-ref`, e.g. `<registry-url>/app-cache:backend`, on each |
+| Build without a cache | `cache: "false"` |
+| Take full control | `--cache-from` and `--cache-to` in `buildx-args`; the action then adds no cache flags of its own |
+
+`cache-ref` is a repository with an optional tag. The action appends `-<architecture>` to the tag, and uses the tag
+`buildcache` when there is none: `<registry-url>/app-cache:backend` becomes `<registry-url>/app-cache:backend-arm64` on
+an arm64 runner.
+
+Any other `buildx build` option goes through `buildx-args` unchanged:
 
 ```yaml
 - uses: coreweave/actions-public/build/buildx-build@main
   with:
+    cache-ref: <registry-url>/app-cache:backend
     buildx-args: |
-      --cache-from=type=registry,ref=<registry-url>/app-cache:${{ runner.arch }}
-      --cache-to=type=registry,ref=<registry-url>/app-cache:${{ runner.arch }},mode=max
+      --target backend
+      --build-arg=VERSION=1.2.3
+      --secret id=netrc,src=${{ runner.temp }}/netrc
 ```
-
-Set `cache: "false"` to build without a cache.
 
 ## Docker Configuration
 The action authenticates from its own temporary Docker config directory. It does not write to or remove the Docker

@@ -32,7 +32,15 @@ inputs:
   cache:
     required: false
     default: "true"
-    description: Whether to reuse layers through a registry cache stored next to the image as the tag 'buildcache-<runner architecture>'. Ignored when buildx-args already has --cache-from or --cache-to
+    description: Whether to reuse layers through a registry cache. Ignored when buildx-args already has --cache-from or --cache-to
+  cache-ref:
+    required: false
+    default: ""
+    description: Where the registry cache is stored, as a repository with an optional tag. '-<runner architecture>' is appended to the tag. Defaults to the tag 'buildcache' in the repository of the first entry in tags
+  cache-mode:
+    required: false
+    default: "max"
+    description: Which layers the registry cache holds. "max" caches every build stage, "min" only the layers of the pushed image
 
   # NOTE: docker-config is required if registry, username and password are not provided.
   #       If both are provided, docker-config will be used.
@@ -70,6 +78,7 @@ runs:
         REGISTRY_PASSWORD: ${{ inputs.password }}
         SETUP_QEMU: ${{ inputs.setup-qemu }}
         CACHE: ${{ inputs.cache }}
+        CACHE_MODE: ${{ inputs.cache-mode }}
       run: |
         # inputs are strings, so anything but these two values would silently turn a switch on or off
         if [[ "$SETUP_QEMU" != "true" && "$SETUP_QEMU" != "false" ]]; then
@@ -78,6 +87,10 @@ runs:
         fi
         if [[ "$CACHE" != "true" && "$CACHE" != "false" ]]; then
           echo "::error::'cache' must be \"true\" or \"false\"."
+          exit 1
+        fi
+        if [[ "$CACHE_MODE" != "max" && "$CACHE_MODE" != "min" ]]; then
+          echo "::error::'cache-mode' must be \"max\" or \"min\"."
           exit 1
         fi
 
@@ -173,6 +186,8 @@ runs:
         BUILDER: ${{ steps.builder.outputs.name }}
         BUILD_CONTEXT: ${{ inputs.context }}
         CACHE: ${{ inputs.cache }}
+        CACHE_MODE: ${{ inputs.cache-mode }}
+        CACHE_REF: ${{ inputs.cache-ref }}
         DOCKERFILE_PATH: ${{ inputs.dockerfile }}
         TAGS: ${{ inputs.tags }}
       run: |
@@ -194,10 +209,17 @@ runs:
           esac
         done
         if [[ "$CACHE" == "true" && "$caller_cache" == "false" ]]; then
-          image=$(echo $TAGS | tr ',' ' ' | awk '{print $1}')
-          # drop the tag but keep a registry port: only the last path segment can carry the tag
-          if [[ "${image##*/}" == *:* ]]; then
-            image="${image%:*}"
+          cache_ref="$CACHE_REF"
+          if [[ -z "$cache_ref" ]]; then
+            # default location: the repository of the first tag
+            cache_ref=$(echo $TAGS | tr ',' ' ' | awk '{print $1}')
+            # drop the tag but keep a registry port: only the last path segment can carry the tag
+            if [[ "${cache_ref##*/}" == *:* ]]; then
+              cache_ref="${cache_ref%:*}"
+            fi
+          fi
+          if [[ "${cache_ref##*/}" != *:* ]]; then
+            cache_ref="$cache_ref:buildcache"
           fi
           # one cache per runner architecture, so native builds of different architectures do not overwrite each other
           case "$(uname -m)" in
@@ -205,11 +227,11 @@ runs:
             aarch64 | arm64) arch=arm64 ;;
             *) arch=$(uname -m) ;;
           esac
-          cache_ref="$image:buildcache-$arch"
-          # mode=min caches only the layers of the pushed image, so no intermediate stage is published.
+          cache_ref="$cache_ref-$arch"
+          # mode=max also stores the layers of intermediate stages, which anyone who can pull the cache can read.
           # ignore-error keeps a registry that rejects the cache from failing the build.
-          cache_args="--cache-from=type=registry,ref=$cache_ref --cache-to=type=registry,ref=$cache_ref,mode=min,image-manifest=true,oci-mediatypes=true,ignore-error=true"
-          echo "Using registry build cache: $cache_ref"
+          cache_args="--cache-from=type=registry,ref=$cache_ref --cache-to=type=registry,ref=$cache_ref,mode=$CACHE_MODE,image-manifest=true,oci-mediatypes=true,ignore-error=true"
+          echo "Using registry build cache: $cache_ref (mode=$CACHE_MODE)"
         fi
 
         # Authenticate from the action's own Docker config dir, so the caller's config is never written or removed.
