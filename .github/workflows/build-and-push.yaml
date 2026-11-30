@@ -1,0 +1,163 @@
+---
+name: Build and push image to GHCR
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: The name of the image. It is pushed as ghcr.io/<owner>/<repository>/<name>
+        required: true
+        type: string
+      context:
+        description: The docker build context
+        required: true
+        type: string
+      dockerfile:
+        description: The dockerfile to build
+        required: true
+        type: string
+      tags:
+        description: A comma- or newline-separated list of image tags
+        required: true
+        type: string
+      buildx-args:
+        description: Additional arguments to pass to 'buildx build'
+        required: false
+        type: string
+        default: ""
+      runners:
+        description: A JSON list of the architectures to build and the runner of that architecture to build each on
+        required: false
+        type: string
+        default: '[{"arch":"amd64","runner":"cw-static-pub-x64-4c"},{"arch":"arm64","runner":"cw-static-pub-arm-4c"}]'
+    outputs:
+      tags:
+        description: A JSON list of the image references that were pushed
+        value: ${{ jobs.manifest.outputs.tags }}
+      digest:
+        description: The digest of the multi-arch image the tags point to
+        value: ${{ jobs.manifest.outputs.digest }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # One native build per architecture. Each pushes <first tag>-<arch> and reports the digest it pushed.
+  build:
+    strategy:
+      matrix:
+        include: ${{ fromJSON(inputs.runners) }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      # Each matrix leg sets only the output named after its own architecture.
+      amd64: ${{ steps.digest.outputs.amd64 }}
+      arm64: ${{ steps.digest.outputs.arm64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Resolve the image reference
+        id: image
+        env:
+          NAME: ${{ inputs.name }}
+          TAGS: ${{ inputs.tags }}
+          ARCH: ${{ matrix.arch }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          # A mislabelled runner would otherwise publish the wrong architecture under this one's name.
+          case "$(uname -m)" in
+            x86_64) runner_arch=amd64 ;;
+            aarch64 | arm64) runner_arch=arm64 ;;
+            *) runner_arch=$(uname -m) ;;
+          esac
+          if [[ "$ARCH" != "$runner_arch" ]]; then
+            echo "::error::'runners' maps $ARCH to '$RUNNER_LABEL', but that runner is $runner_arch."
+            exit 1
+          fi
+
+          image="ghcr.io/$GITHUB_REPOSITORY/$NAME"
+          first_tag=$(echo "$TAGS" | tr ',' '\n' | sed -e 's/ //g' -e '/^$/d' | head -n 1)
+          if [[ -z "$first_tag" ]]; then
+            echo "::error::'tags' must contain at least one tag."
+            exit 1
+          fi
+          # GHCR only accepts lowercase image paths.
+          echo "ref=${image,,}:$first_tag-$ARCH" >> "$GITHUB_OUTPUT"
+      - name: Build and push
+        uses: coreweave/actions-public/build/buildx-build@29659daca5e6cac4c15bfca32022e81d8ee89fc9 # v2.1.0
+        with:
+          context: ${{ inputs.context }}
+          dockerfile: ${{ inputs.dockerfile }}
+          tags: ${{ steps.image.outputs.ref }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+          buildx-args: |
+            --metadata-file ${{ runner.temp }}/build-and-push-metadata.json
+            ${{ inputs.buildx-args }}
+      - name: Record the pushed digest
+        id: digest
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: echo "$ARCH=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/build-and-push-metadata.json")" >> "$GITHUB_OUTPUT"
+
+  # Join the per-architecture images under every requested tag.
+  manifest:
+    needs: build
+    runs-on: ${{ fromJSON(inputs.runners)[0].runner }}
+    permissions:
+      packages: write
+    outputs:
+      tags: ${{ steps.join.outputs.tags }}
+      digest: ${{ steps.join.outputs.digest }}
+    steps:
+      - name: Join the per-architecture images
+        id: join
+        env:
+          NAME: ${{ inputs.name }}
+          TAGS: ${{ inputs.tags }}
+          RUNNERS: ${{ inputs.runners }}
+          DIGESTS: ${{ toJSON(needs.build.outputs) }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_PASSWORD: ${{ github.token }}
+        run: |
+          image="ghcr.io/$GITHUB_REPOSITORY/$NAME"
+          image="${image,,}"
+          mapfile -t tags < <(echo "$TAGS" | tr ',' '\n' | sed -e 's/ //g' -e '/^$/d')
+
+          # Join by the digests this run pushed, not by tag: a concurrent run may have moved the per-architecture tags.
+          sources=()
+          for arch in $(jq -r '.[].arch' <<<"$RUNNERS"); do
+            digest=$(jq -r --arg arch "$arch" '.[$arch] // empty' <<<"$DIGESTS")
+            if [[ -z "$digest" ]]; then
+              echo "::error::No image digest was reported for $arch. Supported architectures are amd64 and arm64."
+              exit 1
+            fi
+            sources+=("$image@$digest")
+          done
+
+          # Log in from a throwaway Docker config, so the runner's own config is never written.
+          runner_docker_dir="${DOCKER_CONFIG:-$HOME/.docker}"
+          export DOCKER_CONFIG="$RUNNER_TEMP/build-and-push-docker"
+          mkdir -p "$DOCKER_CONFIG"
+          if [[ -d "$runner_docker_dir/cli-plugins" ]]; then
+            ln -sfn "$runner_docker_dir/cli-plugins" "$DOCKER_CONFIG/cli-plugins"
+          fi
+          echo "$GHCR_PASSWORD" | docker login ghcr.io --username "$GHCR_USERNAME" --password-stdin
+
+          # One call per tag: GHCR rejected the second tag with 403 when a single call pushed several.
+          # The same sources always produce the same multi-arch image, so every tag gets the same digest.
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools create --tag "$image:$tag" "${sources[@]}"
+          done
+          digest=$(docker buildx imagetools inspect "$image:${tags[0]}" --format '{{json .Manifest}}' | jq -er .digest)
+          rm -rf "$DOCKER_CONFIG"
+
+          {
+            echo "digest=$digest"
+            echo "tags=$(printf '%s\n' "${tags[@]/#/$image:}" | jq -Rnc '[inputs]')"
+          } >> "$GITHUB_OUTPUT"

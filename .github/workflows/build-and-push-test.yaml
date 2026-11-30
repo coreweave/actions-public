@@ -1,0 +1,62 @@
+---
+name: Build and push
+on:
+  pull_request:
+    paths:
+      - build/build-and-push/**
+      - .github/workflows/build-and-push.yaml
+      - .github/workflows/build-and-push-test.yaml
+  push:
+    branches:
+      - main
+    paths:
+      - build/build-and-push/**
+      - .github/workflows/build-and-push.yaml
+      - .github/workflows/build-and-push-test.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Every run pushes the same smoke tags, so runs must not overlap.
+concurrency:
+  group: build-and-push-smoke
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  image:
+    # Pull requests from forks and from Dependabot get a read-only token and cannot push to GHCR.
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/build-and-push.yaml
+    with:
+      name: build-and-push-smoke
+      context: build/build-and-push/test
+      dockerfile: build/build-and-push/test/Dockerfile
+      tags: smoke, smoke-again
+
+  verify:
+    needs: image
+    runs-on: cw-static-pub-x64-4c
+    permissions:
+      packages: read
+    steps:
+      - name: Verify every tag is the same two-architecture image
+        env:
+          TAGS: ${{ needs.image.outputs.tags }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_PASSWORD: ${{ github.token }}
+        run: |
+          echo "$GHCR_PASSWORD" | docker login ghcr.io --username "$GHCR_USERNAME" --password-stdin
+          test "$(jq -r length <<<"$TAGS")" = 2
+          for ref in $(jq -r '.[]' <<<"$TAGS"); do
+            docker buildx imagetools inspect --raw "$ref" |
+              jq -e '[.manifests[].platform.architecture] | contains(["amd64", "arm64"])'
+            test "$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)" = "$DIGEST"
+          done
