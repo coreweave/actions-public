@@ -63,6 +63,11 @@ For an exhaustive list of options you can provide to `buildx-args:`, please refe
     # Default: "max"
     cache-mode: "max"
 
+    # Description: How many times to retry when a registry answers with a rate limit (HTTP 429). "0" turns retrying off.
+    # Required: false
+    # Default: "5"
+    rate-limit-retries: "5"
+
     # Description: A Docker configuration file which buildx will use to authenticate to a container registry to push your image.
     # NOTE: This option takes precedence even if username and password are provided.
     # Required: false
@@ -179,6 +184,18 @@ Any other `buildx build` option goes through `buildx-args` unchanged:
       --build-arg=VERSION=1.2.3
       --secret id=netrc,src=${{ runner.temp }}/netrc
 ```
+
+## Registry Rate Limits
+Registries limit how many requests they accept per minute; GHCR, for example, allows 2000. A workflow that pushes many
+images at once can exceed that, and the registry then rejects a push with HTTP 429 (`toomanyrequests`).
+
+When a build fails that way, the action waits and runs it again, up to `rate-limit-retries` times (5 by default). The
+wait grows with each attempt and is randomised, so jobs that were limited together do not all retry at the same
+moment. The builder keeps the layers it already built, so a retry only repeats the push. Any other failure is not
+retried.
+
+If a workflow still runs out of retries, lower how many builds run at once, for example with `strategy.max-parallel`
+on the calling job.
 
 ## Docker Configuration
 The action authenticates from its own temporary Docker config directory. It does not write to or remove the Docker

@@ -41,6 +41,10 @@ inputs:
     required: false
     default: "max"
     description: Which layers the registry cache holds. "max" caches every build stage, "min" only the layers of the pushed image
+  rate-limit-retries:
+    required: false
+    default: "5"
+    description: How many times to retry when a registry answers with a rate limit (HTTP 429). "0" turns retrying off
 
   # NOTE: docker-config is required if registry, username and password are not provided.
   #       If both are provided, docker-config will be used.
@@ -79,6 +83,7 @@ runs:
         SETUP_QEMU: ${{ inputs.setup-qemu }}
         CACHE: ${{ inputs.cache }}
         CACHE_MODE: ${{ inputs.cache-mode }}
+        RATE_LIMIT_RETRIES: ${{ inputs.rate-limit-retries }}
       run: |
         # inputs are strings, so anything but these two values would silently turn a switch on or off
         if [[ "$SETUP_QEMU" != "true" && "$SETUP_QEMU" != "false" ]]; then
@@ -91,6 +96,10 @@ runs:
         fi
         if [[ "$CACHE_MODE" != "max" && "$CACHE_MODE" != "min" ]]; then
           echo "::error::'cache-mode' must be \"max\" or \"min\"."
+          exit 1
+        fi
+        if [[ ! "$RATE_LIMIT_RETRIES" =~ ^[0-9]+$ ]]; then
+          echo "::error::'rate-limit-retries' must be a whole number, 0 or greater."
           exit 1
         fi
 
@@ -189,6 +198,7 @@ runs:
         CACHE_MODE: ${{ inputs.cache-mode }}
         CACHE_REF: ${{ inputs.cache-ref }}
         DOCKERFILE_PATH: ${{ inputs.dockerfile }}
+        RATE_LIMIT_RETRIES: ${{ inputs.rate-limit-retries }}
         TAGS: ${{ inputs.tags }}
       run: |
         # construct tags
@@ -252,7 +262,28 @@ runs:
 
         # run buildx_cmd
         echo "::debug::Running buildx command: $buildx_cmd"
-        $buildx_cmd
+        build_log="$GITHUB_ACTION_PATH/_tmp/buildkit/build.log"
+        attempts=$((RATE_LIMIT_RETRIES + 1))
+        for ((attempt = 1; attempt <= attempts; attempt++)); do
+          # keep the build's exit status, not tee's
+          set +e
+          $buildx_cmd 2>&1 | tee "$build_log"
+          status=${PIPESTATUS[0]}
+          set -e
+          if [[ "$status" -eq 0 ]]; then
+            break
+          fi
+          # A registry answers 429 when many jobs push at once. The builder still holds every layer it
+          # built, so trying again only repeats the push. Any other failure is final.
+          if [[ "$attempt" -lt "$attempts" ]] && grep -q -i -E 'toomanyrequests|429 Too Many Requests' "$build_log"; then
+            # wait longer each time, with jitter so that jobs limited together do not retry together
+            delay=$((attempt * 10 + RANDOM % 10))
+            echo "::warning::The registry rate-limited this build (attempt $attempt of $attempts). Trying again in ${delay}s."
+            sleep "$delay"
+            continue
+          fi
+          exit "$status"
+        done
 
     - name: Remove BuildKit Workspace
       shell: bash
