@@ -170,3 +170,31 @@ jobs:
         run: |
           test -e "$RUNNER_TEMP/shim/tripped"
           test "$(docker run --rm localhost:5000/buildx-build-smoke:rate-limited cat /arch)" = "$(uname -m)"
+      - name: Make the next build fail once with a dropped connection
+        run: |
+          # the shim from the rate-limit test is first on PATH; find the docker behind it
+          real_docker=$(type -ap docker | grep -v "^$RUNNER_TEMP/shim/" | head -n 1)
+          # Stands in for a download inside the build losing its connection: the first 'docker buildx build' fails
+          # with curl's message.
+          cat > "$RUNNER_TEMP/shim/docker" <<EOF
+          #!/usr/bin/env bash
+          if [[ "\$1 \$2" == "buildx build" && ! -e "$RUNNER_TEMP/shim/dropped" ]]; then
+            touch "$RUNNER_TEMP/shim/dropped"
+            echo "curl: (35) OpenSSL SSL_connect: Connection reset by peer in connection to example.com:443" >&2
+            exit 1
+          fi
+          exec "$real_docker" "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/shim/docker"
+      - name: Build through the dropped connection
+        uses: ./build/buildx-build
+        with:
+          context: ${{ runner.temp }}/image
+          dockerfile: ${{ runner.temp }}/image/Dockerfile
+          tags: localhost:5000/buildx-build-smoke:dropped
+          docker-config: ${{ runner.temp }}/docker-config.json
+          driver-opts: network=host
+      - name: Verify the build was retried and pushed
+        run: |
+          test -e "$RUNNER_TEMP/shim/dropped"
+          test "$(docker run --rm localhost:5000/buildx-build-smoke:dropped cat /arch)" = "$(uname -m)"

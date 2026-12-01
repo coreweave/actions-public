@@ -63,7 +63,8 @@ For an exhaustive list of options you can provide to `buildx-args:`, please refe
     # Default: "max"
     cache-mode: "max"
 
-    # Description: How many times to retry when a registry answers with a rate limit (HTTP 429). "0" turns retrying off.
+    # Description: How many times to retry when a registry answers with a rate limit (HTTP 429) or a connection drops
+    # during the build. "0" turns retrying off.
     # Required: false
     # Default: "5"
     rate-limit-retries: "5"
@@ -191,8 +192,11 @@ images at once can exceed that, and the registry then rejects a push with HTTP 4
 
 When a build fails that way, the action waits and runs it again, up to `rate-limit-retries` times (5 by default). The
 wait grows with each attempt and is randomised, so jobs that were limited together do not all retry at the same
-moment. The builder keeps the layers it already built, so a retry only repeats the push. Any other failure is not
-retried.
+moment. The builder keeps the layers it already built, so a retry only repeats the push.
+
+The same retry covers a connection that drops during the build, for example a download in a `RUN` step that ends
+with `Connection reset by peer`, a TLS handshake timeout or an I/O timeout. Only the end of the build output, where
+buildx reports the failure, is checked. Any other failure is not retried.
 
 If a workflow still runs out of retries, lower how many builds run at once, for example with `strategy.max-parallel`
 on the calling job.
