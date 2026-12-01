@@ -44,7 +44,7 @@ inputs:
   rate-limit-retries:
     required: false
     default: "5"
-    description: How many times to retry when a registry answers with a rate limit (HTTP 429). "0" turns retrying off
+    description: How many times to retry when a registry answers with a rate limit (HTTP 429) or a connection drops during the build. "0" turns retrying off
 
   # NOTE: docker-config is required if registry, username and password are not provided.
   #       If both are provided, docker-config will be used.
@@ -273,12 +273,15 @@ runs:
           if [[ "$status" -eq 0 ]]; then
             break
           fi
-          # A registry answers 429 when many jobs push at once. The builder still holds every layer it
-          # built, so trying again only repeats the push. Any other failure is final.
-          if [[ "$attempt" -lt "$attempts" ]] && grep -q -i -E 'toomanyrequests|429 Too Many Requests' "$build_log"; then
-            # wait longer each time, with jitter so that jobs limited together do not retry together
+          # A registry answers 429 when many jobs push at once, and a download inside the build can lose its
+          # connection. The builder still holds every layer it built, so trying again only repeats the step that
+          # failed. Only the end of the log is checked, where buildx reports the failure, so the same words
+          # earlier in the build output do not count. Any other failure is final.
+          transient='toomanyrequests|429 Too Many Requests|context deadline exceeded|Client\.Timeout exceeded|i/o timeout|TLS handshake timeout|connection reset by peer'
+          if [[ "$attempt" -lt "$attempts" ]] && tail -n 100 "$build_log" | grep -q -i -E "$transient"; then
+            # wait longer each time, with jitter so that jobs that failed together do not retry together
             delay=$((attempt * 10 + RANDOM % 10))
-            echo "::warning::The registry rate-limited this build (attempt $attempt of $attempts). Trying again in ${delay}s."
+            echo "::warning::The build hit a rate limit or a dropped connection (attempt $attempt of $attempts). Trying again in ${delay}s."
             sleep "$delay"
             continue
           fi
