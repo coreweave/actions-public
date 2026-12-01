@@ -113,7 +113,7 @@ jobs:
           # GHCR only accepts lowercase image paths.
           echo "ref=${image,,}:$first_tag-$ARCH" >> "$GITHUB_OUTPUT"
       - name: Build and push
-        uses: coreweave/actions-public/build/buildx-build@1d5037b56572313197f8a9e00816dc0681f08b00 # v2.5.0
+        uses: coreweave/actions-public/build/buildx-build@4fb0e3ddf7f114fa2c6b1996ab7da7e5e0cff9b9 # v2.6.2
         with:
           context: ${{ inputs.context }}
           dockerfile: ${{ inputs.dockerfile }}
