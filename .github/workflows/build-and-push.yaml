@@ -44,6 +44,11 @@ on:
         required: false
         type: string
         default: ""
+      rate-limit-retries:
+        description: How many times to retry a push that GHCR rejected with a rate limit (HTTP 429). 0 turns retrying off
+        required: false
+        type: number
+        default: 5
       runners:
         description: A JSON list of the architectures to build and the runner of that architecture to build each on
         required: false
@@ -108,7 +113,7 @@ jobs:
           # GHCR only accepts lowercase image paths.
           echo "ref=${image,,}:$first_tag-$ARCH" >> "$GITHUB_OUTPUT"
       - name: Build and push
-        uses: coreweave/actions-public/build/buildx-build@df3470cadf963ec676c379fe8731f5c27c02b2e7 # v2.3.0
+        uses: coreweave/actions-public/build/buildx-build@1d5037b56572313197f8a9e00816dc0681f08b00 # v2.5.0
         with:
           context: ${{ inputs.context }}
           dockerfile: ${{ inputs.dockerfile }}
@@ -120,6 +125,7 @@ jobs:
           cache-ref: ${{ inputs.cache-ref }}
           cache-mode: ${{ inputs.cache-mode }}
           driver-opts: ${{ inputs.driver-opts }}
+          rate-limit-retries: ${{ inputs.rate-limit-retries }}
           buildx-args: |
             --metadata-file ${{ runner.temp }}/build-and-push-metadata.json
             ${{ inputs.buildx-args }}
@@ -148,7 +154,30 @@ jobs:
           DIGESTS: ${{ toJSON(needs.build.outputs) }}
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_PASSWORD: ${{ github.token }}
+          RETRIES: ${{ inputs.rate-limit-retries }}
         run: |
+          # GHCR answers 429 when many jobs push at once. Wait and run the command again; any other failure is final.
+          # The output of the last attempt is left in $attempt_log.
+          attempt_log="$RUNNER_TEMP/build-and-push-join.log"
+          retry_on_rate_limit() {
+            local attempt status
+            for ((attempt = 1; attempt <= RETRIES + 1; attempt++)); do
+              set +e
+              "$@" 2>&1 | tee "$attempt_log"
+              status=${PIPESTATUS[0]}
+              set -e
+              if [[ "$status" -eq 0 ]]; then
+                return 0
+              fi
+              if [[ "$attempt" -le "$RETRIES" ]] && grep -q -i -E 'toomanyrequests|429 Too Many Requests' "$attempt_log"; then
+                # wait longer each time, with jitter so that jobs limited together do not retry together
+                sleep $((attempt * 10 + RANDOM % 10))
+                continue
+              fi
+              return "$status"
+            done
+          }
+
           image="ghcr.io/$GITHUB_REPOSITORY/$NAME"
           image="${image,,}"
           mapfile -t tags < <(echo "$TAGS" | tr ',' '\n' | sed -e 's/ //g' -e '/^$/d')
@@ -176,9 +205,10 @@ jobs:
           # One call per tag: GHCR rejected the second tag with 403 when a single call pushed several.
           # The same sources always produce the same multi-arch image, so every tag gets the same digest.
           for tag in "${tags[@]}"; do
-            docker buildx imagetools create --tag "$image:$tag" "${sources[@]}"
+            retry_on_rate_limit docker buildx imagetools create --tag "$image:$tag" "${sources[@]}"
           done
-          digest=$(docker buildx imagetools inspect "$image:${tags[0]}" --format '{{json .Manifest}}' | jq -er .digest)
+          retry_on_rate_limit docker buildx imagetools inspect "$image:${tags[0]}" --format '{{json .Manifest}}' > /dev/null
+          digest=$(jq -er .digest "$attempt_log")
           rm -rf "$DOCKER_CONFIG"
 
           {

@@ -64,6 +64,11 @@ jobs:
       # Default: ""
       driver-opts: ""
 
+      # Description: How many times to retry a push that GHCR rejected with a rate limit (HTTP 429). 0 turns retrying off.
+      # Required: false
+      # Default: 5
+      rate-limit-retries: 5
+
       # Description: A JSON list of the architectures to build and the runner of that architecture to build each on.
       # Required: false
       # Default: amd64 on cw-static-pub-x64-4c and arm64 on cw-static-pub-arm-4c
@@ -97,6 +102,14 @@ The cache inputs are handed to [`buildx-build`][buildx-build-cache], which docum
 > The default `cache-mode: "max"` stores the layers of every build stage, and a GHCR package created from a public
 > repository can be public. If an intermediate stage holds something that must not be published, set
 > `cache-mode: "min"`.
+
+## Rate Limits
+GHCR allows 2000 requests a minute. A workflow that calls this one for many images at once can exceed that, and GHCR
+then rejects a push with HTTP 429. Both the builds and the final join wait and try again when that happens, up to
+`rate-limit-retries` times, with a randomised wait that grows on each attempt.
+
+If a workflow still runs out of retries, lower how many calls run at once with `strategy.max-parallel` on the calling
+job.
 
 ## Outputs
 | Output | Description |
