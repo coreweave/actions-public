@@ -142,3 +142,31 @@ jobs:
           curl -fsS -H 'Accept: application/vnd.oci.image.index.v1+json' \
             http://localhost:5000/v2/buildx-build-smoke/manifests/multi |
             jq -e '[.manifests[].platform.architecture] | contains(["amd64", "arm64"])'
+      - name: Make the next build fail once with a registry rate limit
+        run: |
+          mkdir -p "$RUNNER_TEMP/shim"
+          real_docker=$(command -v docker)
+          # Stands in for a registry answering 429: the first 'docker buildx build' fails with GHCR's message.
+          cat > "$RUNNER_TEMP/shim/docker" <<EOF
+          #!/usr/bin/env bash
+          if [[ "\$1 \$2" == "buildx build" && ! -e "$RUNNER_TEMP/shim/tripped" ]]; then
+            touch "$RUNNER_TEMP/shim/tripped"
+            echo "ERROR: failed to push: toomanyrequests: retry-after: 1ms, allowed: 2000/minute" >&2
+            exit 1
+          fi
+          exec "$real_docker" "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/shim/docker"
+          echo "$RUNNER_TEMP/shim" >> "$GITHUB_PATH"
+      - name: Build through the rate limit
+        uses: ./build/buildx-build
+        with:
+          context: ${{ runner.temp }}/image
+          dockerfile: ${{ runner.temp }}/image/Dockerfile
+          tags: localhost:5000/buildx-build-smoke:rate-limited
+          docker-config: ${{ runner.temp }}/docker-config.json
+          driver-opts: network=host
+      - name: Verify the build was retried and pushed
+        run: |
+          test -e "$RUNNER_TEMP/shim/tripped"
+          test "$(docker run --rm localhost:5000/buildx-build-smoke:rate-limited cat /arch)" = "$(uname -m)"
