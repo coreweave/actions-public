@@ -10,6 +10,10 @@
  - [`kaniko-build`][kaniko-build]
  - [`build-and-push`][build-and-push] (reusable workflow)
 
+## Publish
+
+- [`publish-artifacts`][publish-artifacts]
+
 ## Tools
 
 - [`setup-cwic`][setup-cwic]
@@ -24,3 +28,4 @@
 [build-and-push]: ./build/build-and-push/README.md
 [github-token]: ./tools/oidc/github-token/README.md
 [setup-cwic]: ./cwic/setup-cwic/README.md
+[publish-artifacts]: ./publish/publish-artifacts/README.md
