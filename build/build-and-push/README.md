@@ -64,7 +64,8 @@ jobs:
       # Default: ""
       driver-opts: ""
 
-      # Description: How many times to retry a push that GHCR rejected with a rate limit (HTTP 429). 0 turns retrying off.
+      # Description: How many times to retry when GHCR rejects a request with a rate limit (HTTP 429) or,
+      # in the join step, does not answer in time. 0 turns retrying off.
       # Required: false
       # Default: 5
       rate-limit-retries: 5
@@ -105,8 +106,9 @@ The cache inputs are handed to [`buildx-build`][buildx-build-cache], which docum
 
 ## Rate Limits
 GHCR allows 2000 requests a minute. A workflow that calls this one for many images at once can exceed that, and GHCR
-then rejects a push with HTTP 429. Both the builds and the final join wait and try again when that happens, up to
-`rate-limit-retries` times, with a randomised wait that grows on each attempt.
+then rejects a push with HTTP 429, or stops answering logins in time. Both the builds and the final join wait and try
+again on a 429, up to `rate-limit-retries` times, with a randomised wait that grows on each attempt. The join also
+retries its login and its pushes when the connection to GHCR times out.
 
 If a workflow still runs out of retries, lower how many calls run at once with `strategy.max-parallel` on the calling
 job.

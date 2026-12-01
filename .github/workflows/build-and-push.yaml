@@ -45,7 +45,7 @@ on:
         type: string
         default: ""
       rate-limit-retries:
-        description: How many times to retry a push that GHCR rejected with a rate limit (HTTP 429). 0 turns retrying off
+        description: How many times to retry when GHCR rejects a request with a rate limit (HTTP 429) or, in the join step, does not answer in time. 0 turns retrying off
         required: false
         type: number
         default: 5
@@ -156,10 +156,11 @@ jobs:
           GHCR_PASSWORD: ${{ github.token }}
           RETRIES: ${{ inputs.rate-limit-retries }}
         run: |
-          # GHCR answers 429 when many jobs push at once. Wait and run the command again; any other failure is final.
-          # The output of the last attempt is left in $attempt_log.
+          # When many jobs push at once GHCR answers 429 or stops answering in time. Wait and run the command
+          # again; any other failure is final. The output of the last attempt is left in $attempt_log.
           attempt_log="$RUNNER_TEMP/build-and-push-join.log"
-          retry_on_rate_limit() {
+          transient='toomanyrequests|429 Too Many Requests|context deadline exceeded|Client\.Timeout exceeded|i/o timeout|TLS handshake timeout|connection reset by peer'
+          retry_transient() {
             local attempt status
             for ((attempt = 1; attempt <= RETRIES + 1; attempt++)); do
               set +e
@@ -169,9 +170,11 @@ jobs:
               if [[ "$status" -eq 0 ]]; then
                 return 0
               fi
-              if [[ "$attempt" -le "$RETRIES" ]] && grep -q -i -E 'toomanyrequests|429 Too Many Requests' "$attempt_log"; then
+              if [[ "$attempt" -le "$RETRIES" ]] && grep -q -i -E "$transient" "$attempt_log"; then
                 # wait longer each time, with jitter so that jobs limited together do not retry together
-                sleep $((attempt * 10 + RANDOM % 10))
+                delay=$((attempt * 10 + RANDOM % 10))
+                echo "::warning::GHCR rate-limited or timed out (attempt $attempt of $((RETRIES + 1))). Trying again in ${delay}s."
+                sleep "$delay"
                 continue
               fi
               return "$status"
@@ -200,14 +203,18 @@ jobs:
           if [[ -d "$runner_docker_dir/cli-plugins" ]]; then
             ln -sfn "$runner_docker_dir/cli-plugins" "$DOCKER_CONFIG/cli-plugins"
           fi
-          echo "$GHCR_PASSWORD" | docker login ghcr.io --username "$GHCR_USERNAME" --password-stdin
+          # a function, so that every attempt gets the password on stdin again
+          ghcr_login() {
+            echo "$GHCR_PASSWORD" | docker login ghcr.io --username "$GHCR_USERNAME" --password-stdin
+          }
+          retry_transient ghcr_login
 
           # One call per tag: GHCR rejected the second tag with 403 when a single call pushed several.
           # The same sources always produce the same multi-arch image, so every tag gets the same digest.
           for tag in "${tags[@]}"; do
-            retry_on_rate_limit docker buildx imagetools create --tag "$image:$tag" "${sources[@]}"
+            retry_transient docker buildx imagetools create --tag "$image:$tag" "${sources[@]}"
           done
-          retry_on_rate_limit docker buildx imagetools inspect "$image:${tags[0]}" --format '{{json .Manifest}}' > /dev/null
+          retry_transient docker buildx imagetools inspect "$image:${tags[0]}" --format '{{json .Manifest}}' > /dev/null
           digest=$(jq -er .digest "$attempt_log")
           rm -rf "$DOCKER_CONFIG"
 
