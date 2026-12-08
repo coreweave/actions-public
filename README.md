@@ -27,7 +27,7 @@ To use the [shared preset](./renovate/default.json), add it to your Renovate con
 }
 ```
 
-The preset pins GitHub Actions by digest, labels updates by type, and gives new releases seven days to age. Put repository-specific package rules and release-age overrides in the consuming repository.
+This extends Renovate’s recommended settings, pins GitHub Actions by digest, and applies a seven-day minimum release age. Set package exceptions in the consuming repository.
 
 [caios-login]: ./auth/caios-login/README.md
 [cwcr-login]: ./auth/cwcr-login/README.md
