@@ -1,0 +1,46 @@
+---
+name: Get OIDC GitHub Token
+on:
+  pull_request:
+    paths:
+      - tools/oidc/github-token/**
+      - .github/workflows/github-token.yaml
+  push:
+    branches:
+      - main
+    paths:
+      - tools/oidc/github-token/**
+      - .github/workflows/github-token.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  integration:
+    # A pull request from a fork cannot request an OIDC token.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: cw-static-pub-x64-4c
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Get tokens
+        id: token
+        uses: ./tools/oidc/github-token
+        with:
+          audience: github-token-ci
+      - name: Verify the default token and the requested audience
+        env:
+          DEFAULT_TOKEN: ${{ steps.token.outputs.id_token_default }}
+          AUDIENCE_TOKEN: ${{ steps.token.outputs.id_token_audience }}
+        run: |
+          test -n "$DEFAULT_TOKEN"
+          # the audience is in the token's payload, its second, base64url-encoded part
+          audience=$(jq -rR 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson | .aud' <<<"$AUDIENCE_TOKEN")
+          test "$audience" = github-token-ci

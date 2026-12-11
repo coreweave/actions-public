@@ -18,5 +18,5 @@ outputs:
     description: ID token obtained from GitHub OIDC provider (custom audience)
 
 runs:
-  using: node20
+  using: node24
   main: compiled/index.js
