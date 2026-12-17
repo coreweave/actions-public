@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ ${!#} == https://api.coreweave.com/v1alpha/auth/serviceAccounts:serviceAccountOidcAuth ]]
+jq -e '.oidcToken == "fixture-iam" and .orgUid == "fixture-org" and .serviceAccountUid == "fixture-account" and .durationSeconds == env.EXPECTED_DURATION' >/dev/null
+if [[ ${REJECT_LOGIN:-} == true ]]; then exit 22; fi
+printf '{"bearerToken":"CW-SECRET-fixture-%s"}\n' "$EXPECTED_DURATION"

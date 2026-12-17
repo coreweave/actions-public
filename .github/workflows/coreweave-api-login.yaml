@@ -1,0 +1,87 @@
+---
+name: Log into the CoreWeave API
+on:
+  pull_request:
+    paths: ['auth/coreweave-api-login/**', '.github/workflows/coreweave-api-login.yaml']
+  push:
+    branches: [main]
+    paths: ['auth/coreweave-api-login/**', '.github/workflows/coreweave-api-login.yaml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: cw-static-pub-x64-4c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - working-directory: auth/coreweave-api-login
+        run: |
+          shellcheck login.sh test.sh tests/curl
+          bash test.sh
+
+  integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [cw-static-pub-x64-4c, cw-static-pub-arm-4c]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start local issuer and install mock exchange
+        shell: bash
+        run: |
+          fixtures="$GITHUB_WORKSPACE/auth/coreweave-api-login/tests"
+          dir=$(mktemp -d)
+          install -m 755 "$fixtures/curl" "$dir/curl"
+          echo "$dir" >> "$GITHUB_PATH"
+          python3 "$fixtures/issuer.py" "$dir/url" >"$dir/log" 2>&1 &
+          echo "ISSUER_PID=$!" >> "$GITHUB_ENV"
+          for _ in {1..50}; do test -s "$dir/url" && break; sleep 0.1; done
+          test -s "$dir/url"
+          {
+            echo "ACTIONS_ID_TOKEN_REQUEST_URL=$(cat "$dir/url")"
+            echo 'ACTIONS_ID_TOKEN_REQUEST_TOKEN=fixture'
+            echo 'NO_PROXY=127.0.0.1'
+          } >> "$GITHUB_ENV"
+      - name: Reject a failed exchange
+        id: rejected
+        continue-on-error: true
+        uses: ./auth/coreweave-api-login
+        env:
+          REJECT_LOGIN: 'true'
+          EXPECTED_DURATION: '3600'
+        with:
+          org-id: fixture-org
+          service-account-uid: fixture-account
+      - name: Verify failure did not export credentials
+        run: |
+          test '${{ steps.rejected.outcome }}' = failure
+          test -z "${COREWEAVE_API_TOKEN:-}"
+      - name: Log in with the default lifetime
+        uses: ./auth/coreweave-api-login
+        env:
+          EXPECTED_DURATION: '3600'
+        with:
+          org-id: fixture-org
+          service-account-uid: fixture-account
+      - name: Verify token in a subsequent step
+        run: test "$COREWEAVE_API_TOKEN" = CW-SECRET-fixture-3600
+      - name: Log in again with a custom lifetime
+        uses: ./auth/coreweave-api-login
+        env:
+          EXPECTED_DURATION: '300'
+        with:
+          org-id: fixture-org
+          service-account-uid: fixture-account
+          duration-seconds: '300'
+      - name: Verify token replacement
+        run: test "$COREWEAVE_API_TOKEN" = CW-SECRET-fixture-300
+      - name: Stop the local issuer
+        if: always() && env.ISSUER_PID != ''
+        run: kill "$ISSUER_PID"
