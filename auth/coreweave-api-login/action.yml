@@ -1,0 +1,29 @@
+name: Log into the CoreWeave API
+description: Exchange GitHub OIDC for a short-lived CoreWeave service account token for subsequent job steps.
+inputs:
+  org-id:
+    description: CoreWeave organization ID
+    required: true
+  service-account-uid:
+    description: Server-assigned service account UID, not its display name
+    required: true
+  duration-seconds:
+    description: Requested token lifetime in seconds
+    required: false
+    default: "3600"
+runs:
+  using: composite
+  steps:
+    - name: Request GitHub identity
+      id: oidc
+      uses: coreweave/actions-public/tools/oidc/github-token@529dfe8dccdef1dd1ca1b5c98959720060c2dca6
+      with:
+        audience: https://coreweave.com/iam
+    - name: Authenticate to CoreWeave
+      shell: bash
+      env:
+        OIDC_TOKEN: ${{ steps.oidc.outputs.id_token_audience }}
+        ORG_ID: ${{ inputs.org-id }}
+        SERVICE_ACCOUNT_UID: ${{ inputs.service-account-uid }}
+        DURATION_SECONDS: ${{ inputs.duration-seconds }}
+      run: bash "$GITHUB_ACTION_PATH/login.sh"

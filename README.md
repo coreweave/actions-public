@@ -3,6 +3,7 @@
 ## Authentication
 
 - [`caios-login`][caios-login]
+- [`coreweave-api-login`](./auth/coreweave-api-login/README.md)
 - [`cwcr-login`][cwcr-login]
 
 ## Build
